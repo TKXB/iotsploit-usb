@@ -11,7 +11,7 @@ build, which is how the Windows port is validated from a Linux box.
     # or point it at an already-running daemon, local or remote
     scpi_tcp_smoke.py 127.0.0.1 5025
 """
-import socket, subprocess, sys, time
+import os, socket, subprocess, sys, tempfile, time, zlib
 
 proc = None
 if sys.argv[1] == "--daemon":
@@ -59,6 +59,10 @@ class Dev:
         self.buf += d
     def write(self, cmd):
         self.s.sendall(cmd.encode() + b"\n")
+    def write_data_write(self, payload):
+        len_str = str(len(payload)).encode("ascii")
+        hdr = b"DATA:WRITE #" + str(len(len_str)).encode("ascii") + len_str
+        self.s.sendall(hdr + payload)
     def read_msg(self):
         # Framing per the protocol: '#' -> definite-length block, else to '\n'.
         while not self.buf: self._fill()
@@ -169,13 +173,139 @@ for size in (16, 512, 4096):
 
 # descriptor discovery
 hdrs = d.query_multiline("SYSTem:HELP:HEADers?")
-check("HELP:HEADers? lists commands", b"DEMO:SCAN:STARt" in hdrs and b"DEMO:DATA?" in hdrs, hdrs[:80])
+check("HELP:HEADers? lists commands",
+      b"DEMO:SCAN:STARt" in hdrs and b"DEMO:DATA?" in hdrs
+      and b"SYSTem:EXEC?" in hdrs and b"FILE:OPEN" in hdrs,
+      hdrs[:120])
 desc = d.query("SYSTem:HELP:DESCription?")
-check("descriptor has DEV record", b"DEV" in desc, desc[:60])
-check("descriptor has CMD records", desc.count(b"CMD ") == 9)
+check("descriptor has DEV record", b"DEV" in desc and b"max_block=65536" in desc, desc[:80])
+check("descriptor has CMD records", desc.count(b"CMD ") == 24, f"got {desc.count(b'CMD ')}")
+check("descriptor has EXEC and FILE CMDs",
+      b"CMD SYSTem:EXEC?" in desc and b"CMD SYSTem:EXEC:STARt" in desc
+      and b"CMD FILE:OPEN" in desc and b"CMD FILE:CRC32?" in desc)
 check("aliases are not described", b"CMD GPIO:SET" not in desc and b"CMD DEMO:SCAN?" not in desc)
 check("descriptor has WF record", b"WF demo-scan" in desc and b"done=DEMO:SCAN:STATe?:DONE" in desc)
 check("descriptor params", b"param=pin:u32:req param=value:bool:req" in desc)
+
+# shell command execution (SYSTem:EXEC*)
+check("EXEC starts IDLE", d.query("SYSTem:EXEC:STATe?") == b"IDLE")
+sync_out = d.query('SYSTem:EXEC? "echo sync-ok"')
+check("SYSTem:EXEC? output", sync_out.strip() == b"sync-ok", repr(sync_out))
+check("SYSTem:EXEC:CODE? after sync", d.query("SYSTem:EXEC:CODE?") == b"0")
+
+if proc is not None and os.name != "nt":
+    ml = d.query('SYSTem:EXEC? "printf \'line1\\nline2\\n\'; printf \'err1\\n\' >&2"')
+    check("SYSTem:EXEC? multiline+stderr", ml == b"line1\nline2\nerr1\n", repr(ml))
+
+d.write('SYSTem:EXEC:STARt "echo async-done"')
+deadline = time.time() + 5
+exec_state = b"RUNNING"
+while time.time() < deadline:
+    exec_state = d.query("SYSTem:EXEC:STATe?")
+    if exec_state != b"RUNNING":
+        break
+    time.sleep(0.02)
+check("async EXEC reaches DONE", exec_state == b"DONE", exec_state)
+check("async EXEC code == 0", d.query("SYSTem:EXEC:CODE?") == b"0")
+async_out = d.query("SYSTem:EXEC:OUTPut?")
+check("async EXEC output", async_out.strip() == b"async-done", repr(async_out))
+d.write("SYSTem:EXEC:CLEar")
+check("EXEC CLEar resets IDLE", d.query("SYSTem:EXEC:STATe?") == b"IDLE")
+
+# async EXEC failure + single error latch
+d.write('SYSTem:EXEC:STARt "exit 7"')
+deadline = time.time() + 5
+exec_state = b"RUNNING"
+while time.time() < deadline:
+    exec_state = d.query("SYSTem:EXEC:STATe?")
+    if exec_state != b"RUNNING":
+        break
+    time.sleep(0.02)
+check("failed EXEC reaches FAILED", exec_state == b"FAILED", exec_state)
+check("failed EXEC code == 7", d.query("SYSTem:EXEC:CODE?") == b"7")
+err = d.query("SYSTem:ERRor?")
+check("failed EXEC queues one SCPI error", err.startswith(b"-200,"), err)
+check("second STATe? does not re-queue error",
+      d.query("SYSTem:EXEC:STATe?") == b"FAILED" and d.query("SYSTem:ERRor?").startswith(b"0,"))
+d.write("SYSTem:EXEC:CLEar")
+check("failed EXEC CLEar resets IDLE", d.query("SYSTem:EXEC:STATe?") == b"IDLE")
+
+if proc is not None and os.name != "nt":
+    d.write('SYSTem:EXEC:STARt "sleep 10"')
+    check("long EXEC is RUNNING", d.query("SYSTem:EXEC:STATe?") == b"RUNNING")
+    d.write("SYSTem:EXEC:STOP")
+    check("EXEC STOP transitions to DONE", d.query("SYSTem:EXEC:STATe?") == b"DONE")
+    d.write("SYSTem:EXEC:CLEar")
+    check("stopped EXEC CLEar resets IDLE", d.query("SYSTem:EXEC:STATe?") == b"IDLE")
+
+# binary file transfer (FILE:* + DATA:WRITE / DATA:READ?)
+if proc is not None:
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix="usbscpi_daemon_xfer_")
+    os.close(tmp_fd)
+    try:
+        chunk_64k = bytes((i * 31 + 7) & 0xFF for i in range(65536))
+        chunk_mid = bytes(range(256)) * 4 + b"\x00\r\n#99999binary-mid\x00"
+        chunk_tail = b"\x00append-tail\r\n#12\xff"
+        full_payload = chunk_64k + chunk_mid + chunk_tail
+        expected_crc = zlib.crc32(full_payload) & 0xFFFFFFFF
+
+        check("FILE starts IDLE", d.query("FILE:STATe?") == b"IDLE")
+        d.write(f'FILE:OPEN "{tmp_path}",WRITE')
+        check("FILE state WRITE", d.query("FILE:STATe?") == b"WRITE")
+        check("DATA:FREE? == 65536", d.query("DATA:FREE?") == b"65536")
+
+        # Upload a full 64 KiB chunk + binary chunk with NUL/CR/LF/#
+        d.write_data_write(chunk_64k)
+        d.write_data_write(chunk_mid)
+        d.write("FILE:CLOSe")
+        check("FILE state IDLE after close", d.query("FILE:STATe?") == b"IDLE")
+
+        # Append trailing chunk
+        d.write(f'FILE:OPEN "{tmp_path}",APPEND')
+        check("FILE state APPEND", d.query("FILE:STATe?") == b"APPEND")
+        d.write_data_write(chunk_tail)
+        d.write("FILE:CLOSe")
+        check("FILE state IDLE after append close", d.query("FILE:STATe?") == b"IDLE")
+
+        check("FILE:SIZE? by path",
+              int(d.query(f'FILE:SIZE? "{tmp_path}"')) == len(full_payload))
+        check("FILE:CRC32? matches",
+              int(d.query(f'FILE:CRC32? "{tmp_path}"')) == expected_crc)
+
+        # Read back via DATA:READ?, FILE:SEEK, and FILE:READ?
+        d.write(f'FILE:OPEN "{tmp_path}",READ')
+        check("FILE state READ", d.query("FILE:STATe?") == b"READ")
+        check("FILE:SIZE? open handle", int(d.query("FILE:SIZE?")) == len(full_payload))
+        check("DATA:COUNt? initial", int(d.query("DATA:COUNt?")) == len(full_payload))
+
+        first_data_read = d.query("DATA:READ? 2048")
+        check("DATA:READ? 2048 matches prefix",
+              first_data_read == full_payload[:2048], f"len={len(first_data_read)}")
+
+        seek_off = len(chunk_64k) + 123
+        d.write(f"FILE:SEEK {seek_off}")
+        mid_read = d.query("DATA:READ? 64")
+        check("FILE:SEEK + DATA:READ? matches slice",
+              mid_read == full_payload[seek_off:seek_off + 64])
+
+        d.write("FILE:SEEK 0")
+        downloaded = bytearray()
+        while int(d.query("DATA:COUNt?")) > 0:
+            part = d.query("FILE:READ? 4000")
+            if not part:
+                break
+            downloaded.extend(part)
+        d.write("FILE:CLOSe")
+        check("full FILE:READ? download matches", bytes(downloaded) == full_payload,
+              f"got {len(downloaded)} expected {len(full_payload)}")
+
+        d.write(f'FILE:DELete "{tmp_path}"')
+        err = d.query("SYSTem:ERRor?")
+        check("FILE:DELete succeeds without SCPI error", err.startswith(b"0,"), err)
+        check("FILE:DELete unlinked file", not os.path.exists(tmp_path))
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
 
 # reconnect: usbscpi_clear() must leave the next session clean
 d.write("DEMO:DATA? 4096")   # leave a reply unread, then drop the link

@@ -24,11 +24,21 @@
 #include "usbscpi/usbscpi.h"
 #include "usbscpi_socket.h"
 
+#include "file_xfer.h"
+#include "sys_exec.h"
+
 /* ---------- static storage (no dynamic allocation after init) ---------- */
 
-static uint8_t s_storage[2048];
+static uint8_t s_storage[4096];
 static char    s_line[256];
-static uint8_t s_io[4096];
+static uint8_t s_io[8192];
+
+static void on_exit_signal(int sig) {
+    (void)sig;
+    file_xfer_cleanup();
+    sys_exec_cleanup();
+    _Exit(0);
+}
 
 /* ---------- demo device state ---------- */
 
@@ -195,6 +205,8 @@ static const usbscpi_param_desc_t data_read_params[] = {
         USBSCPI_NO_PARAMS, "none")                                                      \
     CMD("DEMO:DATA?",        cmd_data_read,  "block",   "Read N bytes as a binary block", \
         USBSCPI_PARAMS(data_read_params), "block")                                      \
+    SYS_EXEC_COMMANDS(CMD, ALIAS)                                                       \
+    FILE_XFER_COMMANDS(CMD, ALIAS)                                                      \
     ALIAS("GPIO:SET",        cmd_gpio_set)                                              \
     ALIAS("GPIO:GET?",       cmd_gpio_get)                                              \
     ALIAS("DEMO:SCAN",       cmd_scan_start)                                            \
@@ -226,36 +238,51 @@ int main(int argc, char **argv) {
      * write would still kill the daemon. Windows has no SIGPIPE at all. */
     signal(SIGPIPE, SIG_IGN);
 #endif
+    signal(SIGINT, on_exit_signal);
+    signal(SIGTERM, on_exit_signal);
 
     usbscpi_config_t cfg = {
-        .usb_tx        = usbscpi_socket_tx,
-        .line_buf      = s_line,
-        .line_buf_len  = sizeof(s_line),
-        .max_block_len = 4096,
-        .idn           = "IoTSploit,tcp-demo,0001,0.1.0",
-        .io_buf        = s_io,
-        .io_buf_len    = sizeof(s_io),
-        .proto         = 1,
+        .usb_tx         = usbscpi_socket_tx,
+        .on_block_begin = file_xfer_on_block_begin,
+        .on_block_data  = file_xfer_on_block_data,
+        .on_block_end   = file_xfer_on_block_end,
+        .data_free      = file_xfer_data_free,
+        .data_avail     = file_xfer_data_avail,
+        .data_read      = file_xfer_data_read,
+        .line_buf       = s_line,
+        .line_buf_len   = sizeof(s_line),
+        .max_block_len  = FILE_XFER_MAX_BLOCK_LEN,
+        .idn            = "IoTSploit,tcp-demo,0001,0.1.0",
+        .io_buf         = s_io,
+        .io_buf_len     = sizeof(s_io),
+        .proto          = 1,
         /* A socket is not limited to a USB endpoint's 64/512 bytes; this caps
          * SYSTem:HELP:HEADers? and block reads. */
-        .mtu           = 4096,
-        .descriptor    = &s_descriptor,
+        .mtu            = 4096,
+        .descriptor     = &s_descriptor,
     };
 
     usbscpi_t *dev = usbscpi_init(s_storage, sizeof(s_storage), &cfg);
     if (!dev) {
         fprintf(stderr, "usbscpi_init failed\n");
+        file_xfer_cleanup();
+        sys_exec_cleanup();
         return 1;
     }
     if (usbscpi_register(dev, demo_scpi_commands) != USBSCPI_OK) {
         fprintf(stderr, "usbscpi_register failed\n");
+        file_xfer_cleanup();
+        sys_exec_cleanup();
         return 1;
     }
 
     printf("iotsploit-usb SCPI/TCP daemon listening on %s:%u\n", bind_addr, port);
     fflush(stdout);
 
-    if (usbscpi_socket_serve(dev, bind_addr, port) != 0) {
+    int rc = usbscpi_socket_serve(dev, bind_addr, port);
+    file_xfer_cleanup();
+    sys_exec_cleanup();
+    if (rc != 0) {
         fprintf(stderr, "listen on %s:%u failed\n", bind_addr, port);
         return 1;
     }

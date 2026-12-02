@@ -93,10 +93,23 @@ if(USBSCPI_BUILD_SOCKET_GLUE)
         target_link_libraries(usbscpi_stream_glue PUBLIC ws2_32)
     endif()
 
-    # Desktop SCPI-over-TCP daemon (Linux, Windows, Pi 5): also the
+    # Shared host-side SCPI shell execution and binary file transfer backends
+    # (POSIX + Windows), linked by both usbscpi_daemon and usbscpi_linux_pi5.
+    add_library(usbscpi_host_ops STATIC
+        examples/common/file_xfer.c
+        examples/common/sys_exec.c
+    )
+    target_link_libraries(usbscpi_host_ops PUBLIC usbscpi)
+    target_include_directories(usbscpi_host_ops PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/examples/common>
+    )
+    target_compile_features(usbscpi_host_ops PUBLIC ${USBSCPI_C_STD})
+    target_compile_options(usbscpi_host_ops PRIVATE ${USBSCPI_WARNINGS})
+
+    # Desktop SCPI-over-TCP daemon (Linux, macOS, Windows, Pi 5): also the
     # hardware-free test rig for the Rust host.
     add_executable(usbscpi_daemon examples/daemon/main.c)
-    target_link_libraries(usbscpi_daemon PRIVATE usbscpi_socket_glue)
+    target_link_libraries(usbscpi_daemon PRIVATE usbscpi_socket_glue usbscpi_host_ops)
     target_compile_options(usbscpi_daemon PRIVATE ${USBSCPI_WARNINGS})
     set_target_properties(usbscpi_daemon PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/examples/daemon)
@@ -107,12 +120,10 @@ if(USBSCPI_BUILD_SOCKET_GLUE)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(usbscpi_linux_pi5
             examples/linux-pi5/main.c
-            examples/linux-pi5/file_xfer.c
             examples/linux-pi5/gpio_chardev.c
-            examples/linux-pi5/sys_exec.c
             examples/linux-pi5/sys_status.c
         )
-        target_link_libraries(usbscpi_linux_pi5 PRIVATE usbscpi_socket_glue)
+        target_link_libraries(usbscpi_linux_pi5 PRIVATE usbscpi_socket_glue usbscpi_host_ops)
         target_compile_options(usbscpi_linux_pi5 PRIVATE ${USBSCPI_WARNINGS})
         set_target_properties(usbscpi_linux_pi5 PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/examples/linux-pi5)
