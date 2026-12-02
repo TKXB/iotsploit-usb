@@ -446,7 +446,13 @@ int sys_exec_start(const char *cmd) {
             close(pipefd[1]);
         }
 
+#if defined(__ANDROID__)
+        execl("/system/bin/sh", "sh", "-c", cmd, (char *)NULL);
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+#else
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        execl("/system/bin/sh", "sh", "-c", cmd, (char *)NULL);
+#endif
         _exit(127);
     }
 
