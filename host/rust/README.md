@@ -36,6 +36,7 @@ iotsploit-host workflow wifi-scan # run a multi-step job
 10. [Troubleshooting](#10-troubleshooting)
 11. [Testing](#11-testing)
 12. [Platform setup](#12-platform-setup)
+13. [Local MCP server on Linux](#local-mcp-server-on-linux)
 
 ---
 
@@ -523,3 +524,96 @@ USB shim, so the Linux ✓ exercises the same code).
 | `send 'DATA:READ? 64' -o f` | ✓ | ✓ | ▢ | ▢ |
 | `workflow wifi-scan` (esp32s3) | ✓ | ✓ | ▢ | ▢ |
 | `workflow ble-scan` (nrf52840) | ✓ | ▢ | ▢ | ▢ |
+
+## Local MCP server on Linux
+
+`iotsploit-mcp` lets a local MCP client identify configured SCPI targets,
+read or set simulated GPIO on the TCP demo daemon, and read or set the onboard
+LEDs on an STM32F4 Discovery over USBTMC.
+
+From the repository root, build the host tools and start the demo daemon:
+
+```sh
+cargo build --locked --manifest-path host/rust/Cargo.toml --features mcp --bins
+cmake -S . -B build -DUSBSCPI_BUILD_SOCKET_GLUE=ON
+cmake --build build --target usbscpi_daemon
+./build/examples/daemon/usbscpi_daemon 127.0.0.1 5025
+```
+
+Create a TOML configuration for the bridge:
+
+```toml
+[devices.demo]
+transport = "tcp"
+endpoint = "127.0.0.1:5025"
+expected_model = "tcp-demo"
+expected_serial = "0001"
+gpio_pins = [2]
+allow_gpio_write = false
+```
+
+Configure the client to start the binary via stdio. For clients that use an
+`mcpServers` map, use absolute paths in this entry:
+
+```json
+{
+  "mcpServers": {
+    "iotsploit": {
+      "command": "/path/to/iotsploit-usb/host/rust/target/debug/iotsploit-mcp",
+      "args": ["--config", "/path/to/devices.toml"]
+    }
+  }
+}
+```
+
+Call `list_devices` to see configured aliases. Then call `get_device_info`
+with `{"device":"demo"}` for the verified `*IDN?` identity, protocol metadata
+from `SYSTem:CAPabilities?`, and the typed operations and indices available
+under the live descriptor and configuration. Missing capability metadata or
+unparseable numeric fields appear as `null`. Call `read_gpio` with
+`{"device":"demo","pin":2}` to read the simulated state. To exercise a write,
+set `allow_gpio_write = true`, restart the MCP client, call `set_gpio` with
+`{"device":"demo","pin":2,"value":true}`, and read the pin again. The write
+tool verifies the state before returning.
+
+To add an STM32F4 Discovery, grant the account running the client USBTMC access
+using the [USB access setup](#4-granting-usb-access-one-time). Get the model and
+serial with `iotsploit-host -d usbtmc:0 send '*IDN?'`, using the actual device
+number. Use a stable udev symlink under `/dev` if the kernel number changes
+when you unplug the board.
+
+```toml
+[devices.bench]
+transport = "usbtmc"
+endpoint = "/dev/usbtmc0"
+expected_model = "STM32F4-Disco"
+expected_serial = "REPLACE_WITH_BOARD_SERIAL"
+led_indices = [0]
+allow_led_write = false
+```
+
+Call `read_led` with `{"device":"bench","led":0}`. After configuring the
+board's serial and explicitly enabling LED writes, call `set_led` with
+`{"device":"bench","led":0,"on":true}` to set and verify the green onboard LED.
+The bridge selects the indexed LED commands advertised by the firmware,
+including the older `LED:SET` / `LED:GET?` pair.
+
+GPIO tools are limited to the simulated demo target. Some board firmware
+reconfigures the pin during a GPIO read. TCP targets use loopback and a
+connection per call. If a write outcome is unknown, read the state before
+issuing another write.
+
+### MCP smoke test
+
+After building both Rust binaries and the demo daemon, run from the repository
+root. The test starts its own daemon on a free loopback port.
+
+```sh
+python3 host/rust/tests/scpi_mcp_smoke.py \
+  --mcp host/rust/target/debug/iotsploit-mcp \
+  --cli host/rust/target/debug/iotsploit-host \
+  --daemon build/examples/daemon/usbscpi_daemon
+```
+
+Add `--board /dev/usbtmc0` using the Discovery board's device node to exercise
+and restore its green LED. This check verifies SCPI readback.

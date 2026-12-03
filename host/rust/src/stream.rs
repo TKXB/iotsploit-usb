@@ -49,6 +49,14 @@ impl<R: Read> MsgReader<R> {
     /// Read until one complete message is available, return it, and keep any
     /// trailing bytes buffered for the next call.
     pub(crate) fn read_msg(&mut self, max_len: usize) -> Result<Vec<u8>> {
+        self.read_msg_with(max_len, |_| Ok(()))
+    }
+
+    pub(crate) fn read_msg_with(
+        &mut self,
+        max_len: usize,
+        mut before_read: impl FnMut(&R) -> Result<()>,
+    ) -> Result<Vec<u8>> {
         loop {
             match frame_len(&self.buf, max_len)? {
                 Frame::Complete(n) => {
@@ -67,6 +75,7 @@ impl<R: Read> MsgReader<R> {
                         });
                     }
                     let mut chunk = [0u8; 4096];
+                    before_read(&self.inner)?;
                     let n = self.inner.read(&mut chunk).map_err(map_read_err)?;
                     if n == 0 {
                         return Err(Error::Device(

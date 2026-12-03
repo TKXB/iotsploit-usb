@@ -31,7 +31,7 @@
 //! No `serde`, no `serde_json`, no `toml` — the parser is plain `std`.
 
 use crate::block;
-use crate::session::ScpiSession;
+use crate::session::{Output, ScpiSession};
 use crate::transport::Transport;
 use crate::{Error, Result};
 use std::collections::BTreeMap;
@@ -665,6 +665,22 @@ pub fn fetch<T: Transport>(session: &mut ScpiSession<T>) -> Result<Option<Profil
     }
 
     let payload = block::parse_block(&raw, 1 << 20)?;
+    parse_payload(payload)
+}
+
+/// Fetch a descriptor using the error queue to detect unsupported firmware.
+pub fn fetch_checked<T: Transport>(session: &mut ScpiSession<T>) -> Result<Option<Profile>> {
+    match session.query_optional(DESC_QUERY)? {
+        Some(Output::Block(payload)) => parse_payload(&payload),
+        None | Some(Output::None) => Ok(None),
+        Some(Output::Text(_)) => Err(Error::Scpi {
+            cmd: DESC_QUERY.into(),
+            msg: "expected a descriptor block".into(),
+        }),
+    }
+}
+
+fn parse_payload(payload: &[u8]) -> Result<Option<Profile>> {
     if payload.is_empty() {
         return Ok(None);
     }
