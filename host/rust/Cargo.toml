@@ -13,6 +13,11 @@ path = "src/lib.rs"
 name = "iotsploit-host"
 path = "src/bin/iotsploit-host.rs"
 
+[[bin]]
+name = "iotsploit-mcp"
+path = "src/bin/iotsploit-mcp.rs"
+required-features = ["mcp"]
+
 [features]
 # TCP is std-only, so it costs nothing to include by default.
 default = ["kernel", "tcp"]
@@ -26,10 +31,10 @@ raw-usb = ["nusb", "futures-lite", "async-io"]
 # SCPI over a BLE GATT link (Windows, macOS, Linux/BlueZ) to boards running
 # glue/usbscpi_nimble.c. btleplug is async; a small tokio runtime drives it
 # behind the blocking Transport trait. Linux builds need libdbus-1-dev.
-ble = ["btleplug", "tokio", "futures", "uuid"]
+ble = ["btleplug", "dep:tokio", "futures", "uuid"]
 
-# No serde, no toml, no serde_json — the host crate stays dependency-light.
-# Profile/descriptor/workflow modules parse line-record text with std only.
+# Local MCP server. The default host build continues to use only std.
+mcp = ["kernel", "tcp", "dep:nix", "dep:rmcp", "dep:serde", "dep:serde_json", "dep:toml", "dep:tokio"]
 
 [dependencies]
 nusb = { version = "0.1", optional = true }
@@ -39,6 +44,14 @@ btleplug = { version = "0.13", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"], optional = true }
 futures = { version = "0.3", optional = true }
 uuid = { version = "1", optional = true }
+
+rmcp = { version = "3.12.1", default-features = false, features = ["server", "macros", "transport-io"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+toml = { version = "0.9", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.30", features = ["ioctl"], optional = true }
 
 [profile.release]
 opt-level = 2

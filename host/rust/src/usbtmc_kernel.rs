@@ -64,6 +64,23 @@ impl UsbtmcKernel {
         self
     }
 
+    /// Set the driver timeout for this open USBTMC file.
+    #[cfg(all(feature = "mcp", target_os = "linux"))]
+    pub fn set_timeout_ms(&self, milliseconds: u32) -> Result<()> {
+        use std::os::fd::AsRawFd;
+
+        nix::ioctl_write_ptr!(set_timeout, 91, 10, u32);
+        // Linux USBTMC_SET_TIMEOUT copies one u32 from the caller.
+        unsafe { set_timeout(self.file.as_raw_fd(), &milliseconds) }
+            .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "mcp", not(target_os = "linux")))]
+    pub fn set_timeout_ms(&self, _milliseconds: u32) -> Result<()> {
+        Err(Error::Device("kernel USBTMC is only supported on Linux".into()))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

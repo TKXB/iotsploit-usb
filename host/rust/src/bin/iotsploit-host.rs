@@ -364,25 +364,6 @@ fn open(cli: &Cli) -> std::result::Result<(ScpiSession<Backend>, String), Fail> 
 
 // ── Descriptor and header helpers ───────────────────────────────────────────
 
-/// The device's descriptor, or `None` when its firmware does not serve one.
-/// Uses [`ScpiSession::send_checked`], so an unsupported query reports an
-/// error instead of waiting for a reply that never comes.
-fn read_descriptor(s: &mut ScpiSession<Backend>) -> std::result::Result<Option<Profile>, Fail> {
-    let c = s.send_checked(descriptor::DESC_QUERY)?;
-    match c.output {
-        Output::Block(p) if !p.is_empty() => {
-            let text = String::from_utf8(p).map_err(|e| Fail::from(Error::Scpi {
-                cmd: descriptor::DESC_QUERY.into(),
-                msg: format!("descriptor is not valid UTF-8: {e}"),
-            }))?;
-            descriptor::parse_str(&text).map(Some).map_err(|e| {
-                Fail::from(Error::Scpi { cmd: descriptor::DESC_QUERY.into(), msg: e.to_string() })
-            })
-        }
-        _ => Ok(None),
-    }
-}
-
 /// SCPI short form of one pattern segment: its uppercase letters, digits and
 /// trailing `?` (`STATe?` → `STAT?`).
 fn short_form(segment: &str) -> String {
@@ -581,7 +562,7 @@ fn cmd_info(cli: &Cli) -> CliResult {
     let (mut s, address) = open(cli)?;
     let idn = s.idn()?;
     let caps = s.caps()?;
-    let desc = read_descriptor(&mut s)?;
+    let desc = descriptor::fetch_checked(&mut s)?;
     let num = |v: Option<usize>| v.map_or("?".to_string(), |n| n.to_string());
     println!("device     {idn}");
     println!("address    {address}");
@@ -617,7 +598,7 @@ fn cmd_info(cli: &Cli) -> CliResult {
 
 fn cmd_help(cli: &Cli) -> CliResult {
     let (mut s, _) = open(cli)?;
-    let Some(profile) = read_descriptor(&mut s)? else {
+    let Some(profile) = descriptor::fetch_checked(&mut s)? else {
         let h = headers::fetch_headers(&mut s, None)?;
         if let Some(name) = cli.args.first() {
             return match h.iter().find(|p| scpi_matches(p, name)) {
@@ -793,7 +774,7 @@ fn cmd_workflow(cli: &Cli) -> CliResult {
         .first()
         .ok_or_else(|| usage("workflow needs a name; `help` lists them"))?;
     let (mut s, _) = open(cli)?;
-    let profile = read_descriptor(&mut s)?.ok_or_else(|| Fail {
+    let profile = descriptor::fetch_checked(&mut s)?.ok_or_else(|| Fail {
         code: EXIT_DEVICE,
         msg: "this device does not describe workflows; update its firmware".into(),
     })?;

@@ -223,6 +223,35 @@ impl<T: Transport> ScpiSession<T> {
         Ok(caps::parse_capabilities(&raw))
     }
 
+    /// Query optional protocol metadata without waiting for output on an undefined header.
+    pub fn caps_checked(&mut self) -> Result<Option<caps::Capabilities>> {
+        const COMMAND: &str = "SYSTem:CAPabilities?";
+        match self.query_optional(COMMAND)? {
+            None => Ok(None),
+            Some(Output::Text(text)) => Ok(Some(caps::parse_capabilities(&text))),
+            Some(_) => Err(Error::Scpi {
+                cmd: COMMAND.into(),
+                msg: "expected a text response".into(),
+            }),
+        }
+    }
+
+    pub(crate) fn query_optional(&mut self, cmd: &str) -> Result<Option<Output>> {
+        let checked = self.send_checked(cmd)?;
+        match checked.errors.as_slice() {
+            [] => Ok(Some(checked.output)),
+            [error] if error.code == -113 && checked.output == Output::None => Ok(None),
+            errors => Err(Error::Scpi {
+                cmd: cmd.into(),
+                msg: errors
+                    .iter()
+                    .map(|e| format!("{} {}", e.code, e.message))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            }),
+        }
+    }
+
     /// Run one command and report whether the device accepted it, in a single
     /// round trip.
     ///
